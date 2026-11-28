@@ -75,3 +75,52 @@ class InterconnectIn(BaseModel):
     """整批替换后的互联口清单（全量）。"""
 
     ports: list[PortRef] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------- 二层环路取证
+
+
+class PairIn(BaseModel):
+    """一条物理链路的两端配对。"""
+
+    a_end: PortRef
+    b_end: PortRef
+
+    @property
+    def ends(self) -> tuple[tuple[str, str], tuple[str, str]]:
+        return (
+            (self.a_end.switch_id, self.a_end.port),
+            (self.b_end.switch_id, self.b_end.port),
+        )
+
+
+class ForensicsIn(BaseModel):
+    """开查请求：单个 VLAN+MAC、链路配对、允许的采集时间极差。"""
+
+    vlan: int = Field(ge=1, le=4094)
+    mac: str
+    max_time_spread: float = Field(
+        ge=0, description="环上最早/最晚采集时刻之差的上限（秒）"
+    )
+    pairs: list[PairIn] = Field(min_length=1)
+
+    @field_validator("mac")
+    @classmethod
+    def _norm_mac(cls, v: str) -> str:
+        return normalize_mac(v)
+
+    @field_validator("pairs")
+    @classmethod
+    def _validate_pairs(cls, v: list[PairIn]) -> list[PairIn]:
+        all_ports: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for p in v:
+            a, b = p.ends
+            if a == b:
+                raise ValueError("链路两端不能是同一个端口")
+            for end in (a, b):
+                if end in seen:
+                    raise ValueError(f"端口 {end[0]}:{end[1]} 出现在多条链路配对中")
+                seen.add(end)
+                all_ports.append(end)
+        return v

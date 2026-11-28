@@ -2,16 +2,26 @@
 
 轮询器按轮次上报每台交换机的完整 MAC 表；网管按 VLAN+MAC 查询设备
 当前接在哪个交换机端口。互联口不算接入口。
+
+另提供二层环路取证 API：网管对单个 VLAN+MAC 开查，提交互联口两端配对
+与允许的采集时间极差；服务在每次换表生效后重判，留住首次成环证据。
 """
 
 from __future__ import annotations
 
 import os
+import time
 
 from fastapi import FastAPI, HTTPException, Query
 
 from .db import Database, MacRecord
-from .models import InterconnectIn, MacTableIn, normalize_mac
+from .forensics import (
+    Forensics,
+    ForensicsConflict,
+    ForensicsNotFound,
+    Pair,
+)
+from .models import ForensicsIn, InterconnectIn, MacTableIn, normalize_mac
 
 DEFAULT_TTL_SECONDS = 900.0
 
@@ -24,10 +34,12 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
         else os.environ.get("TABLE_TTL_SECONDS", str(DEFAULT_TTL_SECONDS))
     )
     db = Database(db_path)
+    forensics = Forensics(db.connection, db.lock, ttl)
 
-    app = FastAPI(title="设备接入口定位服务", version="1.0.0")
+    app = FastAPI(title="设备接入口定位服务", version="1.1.0")
     app.state.db = db
     app.state.ttl = ttl
+    app.state.forensics = forensics
 
     @app.get("/health")
     def health() -> dict:
@@ -40,9 +52,24 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
         if not switch_id:
             raise HTTPException(422, "switch_id 不能为空")
         entries = [MacRecord(e.vlan, e.mac, e.port) for e in body.entries]
+        collected_epoch = body.collected_epoch()
         replaced, current_round = db.replace_table(
-            switch_id, body.round, body.collected_epoch(), entries
+            switch_id, body.round, collected_epoch, entries
         )
+        if replaced:
+            # 换表生效后才触发取证；额外留存的数据仅限取证目标条目。
+            # 轮询器换表照常进行，不被取证阻塞。
+            target = forensics.active_target()
+            if target is not None:
+                vlan, mac = target
+                target_entries = [
+                    (e.vlan, e.mac, e.port)
+                    for e in entries
+                    if e.vlan == vlan and e.mac == mac
+                ]
+                forensics.on_table_swapped(
+                    switch_id, body.round, collected_epoch, target_entries, time.time()
+                )
         return {
             "switch_id": switch_id,
             "replaced": replaced,
@@ -99,6 +126,45 @@ def create_app(db_path: str | None = None, ttl: float | None = None) -> FastAPI:
                 {"switch_id": sw, "port": port} for sw, port in candidates
             ]
         return result
+
+    # ---------------- 网管：二层环路取证 ----------------
+    @app.post("/forensics", status_code=201)
+    def start_forensics(body: ForensicsIn) -> dict:
+        pairs = [
+            Pair(
+                p.a_end.switch_id,
+                p.a_end.port,
+                p.b_end.switch_id,
+                p.b_end.port,
+            )
+            for p in body.pairs
+        ]
+        try:
+            return forensics.start(
+                body.vlan, body.mac, body.max_time_spread, pairs, time.time()
+            )
+        except ForensicsConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/forensics")
+    def list_forensics() -> dict:
+        return {"forensics": forensics.list_all()}
+
+    @app.get("/forensics/{forensics_id}")
+    def get_forensics(forensics_id: str) -> dict:
+        try:
+            return forensics.get(forensics_id)
+        except ForensicsNotFound as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/forensics/{forensics_id}/end")
+    def end_forensics(forensics_id: str) -> dict:
+        try:
+            return forensics.end(forensics_id, time.time())
+        except ForensicsNotFound as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ForensicsConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     return app
 

@@ -77,6 +77,14 @@ class Database:
         self._conn.commit()
         self._lock = threading.Lock()
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        return self._conn
+
+    @property
+    def lock(self) -> threading.Lock:
+        return self._lock
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
